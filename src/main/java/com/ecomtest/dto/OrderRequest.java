@@ -20,7 +20,6 @@ public class OrderRequest {
     @Positive
     private Integer quantity;
 
-    @NotNull
     @PositiveOrZero
     private BigDecimal unitPrice;
 

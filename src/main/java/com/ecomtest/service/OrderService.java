@@ -1,6 +1,7 @@
 package com.ecomtest.service;
 
 import com.ecomtest.dto.OrderRequest;
+import com.ecomtest.entity.IdempotencyRecord;
 import com.ecomtest.entity.Order;
 import com.ecomtest.entity.OrderStatus;
 import com.ecomtest.entity.Product;
@@ -9,6 +10,7 @@ import com.ecomtest.exception.BadRequestException;
 import com.ecomtest.exception.ConflictException;
 import com.ecomtest.exception.ForbiddenException;
 import com.ecomtest.exception.ResourceNotFoundException;
+import com.ecomtest.repository.IdempotencyRecordRepository;
 import com.ecomtest.repository.OrderRepository;
 import com.ecomtest.repository.ProductRepository;
 import org.springframework.security.core.Authentication;
@@ -17,9 +19,17 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.EnumMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 @Service
@@ -36,32 +46,74 @@ public class OrderService {
         ALLOWED_TRANSITIONS.put(OrderStatus.CANCELLED, Set.of());
     }
 
+    private static final String ORDER_NUMBER_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    private static final SecureRandom RANDOM = new SecureRandom();
+
     private final OrderRepository orderRepository;
     private final ProductRepository productRepository;
+    private final IdempotencyRecordRepository idempotencyRecordRepository;
 
-    public OrderService(OrderRepository orderRepository, ProductRepository productRepository) {
+    public OrderService(OrderRepository orderRepository,
+                        ProductRepository productRepository,
+                        IdempotencyRecordRepository idempotencyRecordRepository) {
         this.orderRepository = orderRepository;
         this.productRepository = productRepository;
+        this.idempotencyRecordRepository = idempotencyRecordRepository;
     }
 
     @Transactional
     public Order create(OrderRequest request, Authentication authentication) {
+        return create(request, authentication, null);
+    }
+
+    @Transactional
+    public Order create(OrderRequest request, Authentication authentication, String idempotencyKey) {
+        String key = normalizeIdempotencyKey(idempotencyKey);
+        String owner = ownerOf(authentication);
+        String requestHash = null;
+        if (key != null) {
+            requestHash = fingerprint(request);
+            Optional<IdempotencyRecord> existing =
+                    idempotencyRecordRepository.findByOwnerEmailAndIdempotencyKey(owner, key);
+            if (existing.isPresent()) {
+                IdempotencyRecord record = existing.get();
+                if (!record.getRequestHash().equals(requestHash)) {
+                    throw new ConflictException("Idempotency-Key was already used with a different request payload");
+                }
+                return orderRepository.findById(record.getOrderId())
+                        .orElseThrow(() -> new ResourceNotFoundException("Order not found: " + record.getOrderId()));
+            }
+        }
+
         validateQuantity(request.getQuantity());
 
         Product product = productRepository.findById(request.getProductId())
                 .orElseThrow(() -> new ResourceNotFoundException("Product not found: " + request.getProductId()));
+        validateRequestedUnitPrice(request, product);
         reserveStock(product, request.getQuantity());
 
         Order order = new Order();
+        order.setOrderNumber(generateOrderNumber());
         order.setCustomerName(request.getCustomerName());
         order.setProduct(product);
         order.setQuantity(request.getQuantity());
-        order.setUnitPrice(request.getUnitPrice());
+        order.setUnitPrice(product.getPrice());
+        order.setTotalAmount(product.getPrice().multiply(BigDecimal.valueOf(request.getQuantity())));
         order.setStatus(OrderStatus.PENDING);
         if (authentication != null) {
             order.setCustomerEmail(authentication.getName());
         }
-        return orderRepository.save(order);
+        Order saved = orderRepository.save(order);
+
+        if (key != null) {
+            IdempotencyRecord record = new IdempotencyRecord();
+            record.setOwnerEmail(owner);
+            record.setIdempotencyKey(key);
+            record.setRequestHash(requestHash);
+            record.setOrderId(saved.getId());
+            idempotencyRecordRepository.save(record);
+        }
+        return saved;
     }
 
     @Transactional(readOnly = true)
@@ -72,20 +124,20 @@ public class OrderService {
 
     @Transactional(readOnly = true)
     public List<Order> list() {
-        return orderRepository.findAll();
+        return orderRepository.findAllByOrderByCreatedAtAscOrderNumberAsc();
     }
 
     @Transactional
     public Order update(Long id, OrderRequest request) {
         validateQuantity(request.getQuantity());
         Order order = get(id);
-        boolean pricingFieldsChanged = hasPricingFieldsChanged(order, request);
-
-        if (order.getStatus() != OrderStatus.PENDING && pricingFieldsChanged) {
-            throw new ConflictException("Order " + id + " cannot change product, quantity or price after leaving PENDING");
+        if (order.getStatus() != OrderStatus.PENDING) {
+            throw new ConflictException("Order " + id + " cannot be edited after leaving PENDING");
         }
 
-        if (order.getStatus() == OrderStatus.PENDING && pricingFieldsChanged) {
+        boolean reservationChanged = !order.getProduct().getId().equals(request.getProductId())
+                || !order.getQuantity().equals(request.getQuantity());
+        if (reservationChanged) {
             adjustReservation(order, request);
         }
 
@@ -94,7 +146,8 @@ public class OrderService {
         order.setCustomerName(request.getCustomerName());
         order.setProduct(product);
         order.setQuantity(request.getQuantity());
-        order.setUnitPrice(request.getUnitPrice());
+        order.setUnitPrice(product.getPrice());
+        order.setTotalAmount(product.getPrice().multiply(BigDecimal.valueOf(request.getQuantity())));
         return orderRepository.save(order);
     }
 
@@ -154,15 +207,62 @@ public class OrderService {
         reserveStock(newProduct, request.getQuantity());
     }
 
-    private boolean hasPricingFieldsChanged(Order order, OrderRequest request) {
-        if (!order.getProduct().getId().equals(request.getProductId())) {
-            return true;
-        }
-        if (!order.getQuantity().equals(request.getQuantity())) {
-            return true;
-        }
+    private void validateRequestedUnitPrice(OrderRequest request, Product product) {
         BigDecimal requestedPrice = request.getUnitPrice();
-        return requestedPrice == null || order.getUnitPrice().compareTo(requestedPrice) != 0;
+        if (requestedPrice != null && product.getPrice() != null
+                && requestedPrice.compareTo(product.getPrice()) != 0) {
+            throw new BadRequestException("unitPrice does not match the product price");
+        }
+    }
+
+    private String normalizeIdempotencyKey(String idempotencyKey) {
+        if (idempotencyKey == null) {
+            return null;
+        }
+        String trimmed = idempotencyKey.trim();
+        if (trimmed.isEmpty()) {
+            throw new BadRequestException("Idempotency-Key must not be blank");
+        }
+        if (trimmed.length() > 100) {
+            throw new BadRequestException("Idempotency-Key must not exceed 100 characters");
+        }
+        return trimmed;
+    }
+
+    private String ownerOf(Authentication authentication) {
+        if (authentication == null || authentication.getName() == null) {
+            return "anonymous";
+        }
+        return authentication.getName();
+    }
+
+    private String fingerprint(OrderRequest request) {
+        String canonical = String.valueOf(request.getCustomerName())
+                + "|" + request.getProductId()
+                + "|" + request.getQuantity()
+                + "|" + (request.getUnitPrice() == null ? "null" : request.getUnitPrice().stripTrailingZeros().toPlainString())
+                + "|" + (request.getStatus() == null ? "null" : request.getStatus().name());
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            return HexFormat.of().formatHex(digest.digest(canonical.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 is not available", ex);
+        }
+    }
+
+    private String generateOrderNumber() {
+        int year = LocalDate.now(ZoneOffset.UTC).getYear();
+        for (int attempt = 0; attempt < 20; attempt++) {
+            StringBuilder suffix = new StringBuilder(6);
+            for (int i = 0; i < 6; i++) {
+                suffix.append(ORDER_NUMBER_ALPHABET.charAt(RANDOM.nextInt(ORDER_NUMBER_ALPHABET.length())));
+            }
+            String candidate = "ORD-" + year + "-" + suffix;
+            if (!orderRepository.existsByOrderNumber(candidate)) {
+                return candidate;
+            }
+        }
+        throw new ConflictException("Unable to generate a unique order number");
     }
 
     private void reserveStock(Product product, Integer quantity) {
