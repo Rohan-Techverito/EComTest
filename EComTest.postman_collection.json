@@ -1,7 +1,7 @@
 {
   "info": {
     "name": "EComTest API",
-    "description": "Postman collection for all EComTest REST endpoints.",
+    "description": "Postman collection for all EComTest REST endpoints. Register and Login first so the session cookie is stored, then call the protected product and order endpoints. Order creation accepts an optional Idempotency-Key header.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [
@@ -157,7 +157,8 @@
           "request": {
             "method": "POST",
             "header": [
-              { "key": "Content-Type", "value": "application/json" }
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "order-{{$guid}}", "description": "Optional. Reusing the same key with the same payload returns the original order." }
             ],
             "body": {
               "mode": "raw",
