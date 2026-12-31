@@ -24,7 +24,6 @@ public class OrderRequest {
     @PositiveOrZero
     private BigDecimal unitPrice;
 
-    @NotNull
     private OrderStatus status;
 
     public String getCustomerName() {

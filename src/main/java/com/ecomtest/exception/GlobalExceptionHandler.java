@@ -26,6 +26,43 @@ public class GlobalExceptionHandler {
                 .body(body(HttpStatus.CONFLICT, "Email is already registered"));
     }
 
+    @ExceptionHandler(ConflictException.class)
+    public ResponseEntity<Map<String, Object>> handleConflict(ConflictException ex) {
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(body(HttpStatus.CONFLICT, ex.getMessage()));
+    }
+
+    @ExceptionHandler(ForbiddenException.class)
+    public ResponseEntity<Map<String, Object>> handleForbidden(ForbiddenException ex) {
+        return ResponseEntity.status(HttpStatus.FORBIDDEN).body(body(HttpStatus.FORBIDDEN, ex.getMessage()));
+    }
+
+    @ExceptionHandler(BadRequestException.class)
+    public ResponseEntity<Map<String, Object>> handleBadRequest(BadRequestException ex) {
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(body(HttpStatus.BAD_REQUEST, ex.getMessage()));
+    }
+
+    @ExceptionHandler(RuntimeException.class)
+    public ResponseEntity<Map<String, Object>> handleRuntime(RuntimeException ex) {
+        if (isOptimisticLockingFailure(ex)) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(body(HttpStatus.CONFLICT, "Concurrent modification detected; please retry the request"));
+        }
+        throw ex;
+    }
+
+    private boolean isOptimisticLockingFailure(Throwable ex) {
+        Throwable current = ex;
+        while (current != null) {
+            String name = current.getClass().getName();
+            if (name.contains("OptimisticLock") || name.contains("StaleObjectState")
+                    || name.contains("StaleState") || name.contains("ConcurrencyFailure")) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
+    }
+
     @ExceptionHandler(AuthenticationException.class)
     public ResponseEntity<Map<String, Object>> handleAuthentication(AuthenticationException ex) {
         return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
